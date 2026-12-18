@@ -61,6 +61,8 @@
 
 #ifdef __OS2__
 #define INCL_KBD
+#define INCL_DOSFILEMGR
+#define INCL_DOSERRORS
 #include <os2.h>
 #endif
 
@@ -498,6 +500,27 @@ server_alive_check(struct ssh *ssh)
 	schedule_server_alive_check();
 }
 
+#ifdef __OS2__
+/*
+ * KbdPeek() only sees input that reaches us through the OS/2 keyboard, i.e.
+ * when fd is an OS/2 device handle whose driver has the console-input
+ * attribute (bit 0 of the device attribute word, DEV_CIN in the DDK's
+ * devhdr.h), as the console handles of a VIO window do. A tty that kLIBC
+ * emulates, such as a pseudo-terminal, is not that: its OS/2 handle is a
+ * placeholder opened on NUL, so KbdPeek() never reports its input and it has
+ * to be polled with select() instead.
+ */
+static int
+os2_is_console_kbd(int fd)
+{
+	ULONG type, attr;
+
+	if (DosQueryHType((HFILE)fd, &type, &attr) != NO_ERROR)
+		return 0;
+	return (type & 0xff) == HANDTYPE_DEVICE && (attr & 0x0001) != 0;
+}
+#endif
+
 /*
  * Waits until the client can do something (some data becomes available on
  * one of the file descriptors).
@@ -561,6 +584,7 @@ client_wait_until_can_do_something(struct ssh *ssh,
 	memset(readset_sav, 0, *nallocp);
 	memset(writeset_sav, 0, *nallocp);
 	int readfd = -1;
+	int readfd_kbd = 0;
 	int writefd = -1;
 	int i;
 	for (i = 0; i <= *maxfdp; i++) {
@@ -579,10 +603,27 @@ client_wait_until_can_do_something(struct ssh *ssh,
 		}
 	}
 
+	// the console keyboard is polled with KbdPeek, any other tty (e.g. a pty)
+	// with a select() on that fd alone, as kLIBC's select() refuses to mix it
+	// with sockets
+	if (readfd >= 0)
+		readfd_kbd = os2_is_console_kbd(readfd);
+
 	while(1) {
 		// is there any keyboad input ready?
-		if (readfd >= 0 && (KbdPeek(&ki, 0) == 0
+		if (readfd >= 0 && !readfd_kbd) {
+			struct timeval tv0 = { 0, 0 };
+			memset(*readsetp, 0, *nallocp);
+			FD_SET(readfd, *readsetp);
+			ret = select(readfd + 1, *readsetp, NULL, NULL, &tv0);
+			if (ret < 0)
+				break;
+		} else if (readfd >= 0 && (KbdPeek(&ki, 0) == 0
 			&& (ki.fbStatus & KBDTRF_FINAL_CHAR_IN))) {
+			ret = 1;
+		} else
+			ret = 0;
+		if (ret > 0) {
 			memset(*readsetp, 0, *nallocp);
 			FD_SET(readfd, *readsetp);
 			ret = 1;
